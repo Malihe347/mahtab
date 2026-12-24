@@ -4,6 +4,7 @@ import { loadConfig } from '../config.js';
 import { openDb } from '../db.js';
 
 const db = openDb(loadConfig().dbPath);
+if (!db) { console.error('database unavailable'); process.exit(1); }
 const [cmd, ...a] = process.argv.slice(2);
 if (cmd === 'list') {
   console.table(db.prepare(`SELECT p.id, p.name, s.color_index AS color, s.size_index AS size, s.quantity

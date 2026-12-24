@@ -1,14 +1,38 @@
 {
-  "worktrees": {},
-  "sessions": {},
+  "worktrees": {
+    "wt-1798118164613-1": {
+      "branch": "real-xylophone",
+      "path": "c:\\users\\pishgaman\\desktop\\mahtabstore\\mahtab-store\\.kilo\\worktrees\\real-xylophone",
+      "parentBranch": "main",
+      "createdAt": "2026-12-24T13:16:04.613Z",
+      "remote": "origin",
+      "branchOwned": true
+    }
+  },
+  "sessions": {
+    "ses_d5992e547ffeH7VOpUMKqtOExu": {
+      "worktreeId": null,
+      "createdAt": "2026-12-24T05:01:38.176Z"
+    },
+    "ses_d57ce2aeeffePR9MaS3GimCjQt": {
+      "worktreeId": "wt-1798118164613-1",
+      "createdAt": "2026-12-24T13:16:14.151Z"
+    }
+  },
   "tabOrder": {
     "local": [
-      "pending:92f2a3a3-22af-48e8-813f-3ff2e98e241f"
+      "pending:92f2a3a3-22af-48e8-813f-3ff2e98e241f",
+      "pending:6a6178aa-e587-48c2-b75e-056054f02676",
+      "ses_d5992e547ffeH7VOpUMKqtOExu"
     ]
   },
+  "worktreeOrder": [
+    "wt-1798118164613-1"
+  ],
   "sessionsCollapsed": true,
   "activeTarget": {
     "projectId": "prj-2c941c189dd1",
-    "kind": "local"
+    "kind": "session",
+    "sessionId": "ses_d57ce2aeeffePR9MaS3GimCjQt"
   }
 }

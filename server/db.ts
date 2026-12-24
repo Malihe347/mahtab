@@ -1,13 +1,26 @@
-import Database from 'better-sqlite3';
+import { createRequire } from 'node:module';
 import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import type { Catalog } from '../shared/types.js';
+import type { Database as DbInstance } from 'better-sqlite3';
 
-export type Db = Database.Database;
+const require = createRequire(import.meta.url);
+
+export type Db = DbInstance;
+
+type DbConstructor = new (filename: string, options?: any) => Db;
+
+let Database: DbConstructor | null = null;
+try {
+  Database = require('better-sqlite3');
+} catch {}
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const catalogFile = path.join(here, 'data', 'catalog.json');
 const catalogSource = here.includes('dist-server') ? path.join(here, '..', '..', 'server', 'data', 'catalog.json') : catalogFile;
+
+const AVAILABLE_CAP = 5;
 
 const schema = `
 CREATE TABLE IF NOT EXISTS categories (slug TEXT PRIMARY KEY, title TEXT NOT NULL, sort INTEGER NOT NULL);
@@ -41,14 +54,22 @@ interface SeedProduct {
   colors: unknown[]; stock: number[][];
 }
 
-export function openDb(file: string): Db {
-  if (file !== ':memory:') fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true });
-  const db = new Database(file);
-  db.pragma('journal_mode = WAL');
-  db.pragma('foreign_keys = ON');
-  db.exec(schema);
-  seedIfEmpty(db);
-  return db;
+export function openDb(file: string): Db | null {
+  const dbConstructor = Database;
+  if (!dbConstructor) return null;
+  try {
+    if (file !== ':memory:') {
+      try { fs.mkdirSync(path.dirname(path.resolve(file)), { recursive: true }); } catch {}
+    }
+    const db = new dbConstructor(file);
+    db.pragma('journal_mode = WAL');
+    db.pragma('foreign_keys = ON');
+    db.exec(schema);
+    seedIfEmpty(db);
+    return db;
+  } catch {
+    return null;
+  }
 }
 
 function seedIfEmpty(db: Db) {
@@ -65,4 +86,26 @@ function seedIfEmpty(db: Db) {
       p.stock.forEach((row, ci) => row.forEach((q, si) => insS.run(p.id, ci, si, q)));
     }
   })();
+}
+
+export function loadCatalogFromJson(): Catalog {
+  const data = JSON.parse(fs.readFileSync(catalogSource, 'utf8')) as { categories: { slug: string; title: string }[]; products: SeedProduct[] };
+  return {
+    categories: data.categories.map((c, i) => ({ slug: c.slug, title: c.title, sort: i })),
+    products: data.products.map((p) => ({
+      id: p.id,
+      category: p.category,
+      name: p.name,
+      price: p.price,
+      description: p.description,
+      sizes: p.sizes,
+      colors: (p.colors as { name: string; hex: string; image: { src: string; small: string; width: number; height: number } }[]).map((c) => ({
+        name: c.name,
+        hex: c.hex,
+        image: c.image,
+      })),
+      available: p.stock.map((row: number[]) => row.map((q) => Math.min(q, AVAILABLE_CAP))),
+      sales: 0,
+    })),
+  };
 }

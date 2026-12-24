@@ -2,6 +2,7 @@ import crypto from 'node:crypto';
 import { createOrderSchema, type OrderItemInput } from '../shared/validation.js';
 import type { Catalog, CatalogProduct, OrderStatus, PublicOrder } from '../shared/types.js';
 import type { Db } from './db.js';
+import { loadCatalogFromJson } from './db.js';
 import { AppError } from './errors.js';
 import type { Gateway } from './payments/gateway.js';
 
@@ -15,7 +16,7 @@ export type SettleOutcome = { status: OrderStatus | 'unknown'; token?: string };
 
 export class OrderService {
   constructor(
-    private readonly db: Db,
+    private readonly db: Db | null,
     private readonly gateway: Gateway,
     private readonly opts: { baseUrl: string; ttlMs: number; log?: (event: string, data: object) => void },
   ) {}
@@ -24,11 +25,12 @@ export class OrderService {
 
   /* ---------- catalog (read model) ---------- */
   catalog(): Catalog {
-    const cats = this.db.prepare('SELECT slug, title FROM categories ORDER BY sort').all() as Catalog['categories'];
-    const rows = this.db.prepare('SELECT * FROM products ORDER BY id').all() as {
+    if (!this.db) return loadCatalogFromJson();
+    const cats = this.db!.prepare('SELECT slug, title FROM categories ORDER BY sort').all() as Catalog['categories'];
+    const rows = this.db!.prepare('SELECT * FROM products ORDER BY id').all() as {
       id: number; category: string; name: string; price: number; description: string; sizes: string; colors: string;
     }[];
-    const stock = this.db.prepare('SELECT product_id, color_index, size_index, quantity FROM stock').all() as {
+    const stock = this.db!.prepare('SELECT product_id, color_index, size_index, quantity FROM stock').all() as {
       product_id: number; color_index: number; size_index: number; quantity: number;
     }[];
     const byProduct = new Map<number, number[][]>();
@@ -37,7 +39,7 @@ export class OrderService {
       (grid[s.color_index] ??= [])[s.size_index] = Math.min(s.quantity, AVAILABLE_CAP);
       byProduct.set(s.product_id, grid);
     }
-    const sold = new Map((this.db.prepare("SELECT oi.product_id AS id, SUM(oi.quantity) AS n FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.status = 'paid' GROUP BY oi.product_id").all() as { id: number; n: number }[]).map((r) => [r.id, r.n]));
+    const sold = new Map((this.db!.prepare("SELECT oi.product_id AS id, SUM(oi.quantity) AS n FROM order_items oi JOIN orders o ON o.id = oi.order_id WHERE o.status = 'paid' GROUP BY oi.product_id").all() as { id: number; n: number }[]).map((r) => [r.id, r.n]));
     const products: CatalogProduct[] = rows.map((r) => ({
       id: r.id, category: r.category, name: r.name, price: r.price, description: r.description,
       sizes: JSON.parse(r.sizes), colors: JSON.parse(r.colors), available: byProduct.get(r.id) ?? [], sales: sold.get(r.id) ?? 0,
@@ -47,18 +49,19 @@ export class OrderService {
 
   /* ---------- checkout ---------- */
   async create(input: unknown): Promise<{ token: string; paymentUrl: string }> {
+    if (!this.db) throw new AppError(503, 'database_unavailable', 'قاعدة داده در دسترس نیست');
     const data = createOrderSchema.parse(input);
     const items = mergeItems(data.items);
     const token = crypto.randomBytes(32).toString('base64url');
     const now = Date.now();
 
-    const reserve = this.db.prepare(
+    const reserve = this.db!.prepare(
       'UPDATE stock SET quantity = quantity - ? WHERE product_id = ? AND color_index = ? AND size_index = ? AND quantity >= ?',
     );
-    const getProduct = this.db.prepare('SELECT price, name, sizes, colors FROM products WHERE id = ?');
-    const getQty = this.db.prepare('SELECT quantity FROM stock WHERE product_id = ? AND color_index = ? AND size_index = ?');
+    const getProduct = this.db!.prepare('SELECT price, name, sizes, colors FROM products WHERE id = ?');
+    const getQty = this.db!.prepare('SELECT quantity FROM stock WHERE product_id = ? AND color_index = ? AND size_index = ?');
 
-    const placed = this.db.transaction(() => {
+    const placed = this.db!.transaction(() => {
       let total = 0;
       const lines: { it: OrderItemInput; price: number }[] = [];
       for (const it of items) {
@@ -75,13 +78,13 @@ export class OrderService {
         lines.push({ it, price: p.price });
       }
       if (total > MAX_ORDER_TOMAN) throw new AppError(400, 'order_too_large', 'مبلغ سفارش بیش از سقف مجاز است');
-      const ins = this.db.prepare(
+      const ins = this.db!.prepare(
         `INSERT INTO orders (token,status,total,name,mobile,postal_code,address,gateway,created_at,expires_at)
          VALUES (?,?,?,?,?,?,?,?,?,?)`,
       ).run(token, 'pending', total, data.customer.name, data.customer.mobile, data.customer.postalCode,
         data.customer.address, this.gateway.name, now, now + this.opts.ttlMs);
       const orderId = Number(ins.lastInsertRowid);
-      const insItem = this.db.prepare('INSERT INTO order_items VALUES (?,?,?,?,?,?)');
+      const insItem = this.db!.prepare('INSERT INTO order_items VALUES (?,?,?,?,?,?)');
       for (const l of lines) insItem.run(orderId, l.it.productId, l.it.colorIndex, l.it.sizeIndex, l.it.quantity, l.price);
       return { orderId, total };
     })();
@@ -93,7 +96,7 @@ export class OrderService {
         callbackUrl: `${this.opts.baseUrl}/api/payment/callback`,
         mobile: data.customer.mobile,
       });
-      this.db.prepare('UPDATE orders SET authority = ? WHERE id = ?').run(pay.authority, placed.orderId);
+      this.db!.prepare('UPDATE orders SET authority = ? WHERE id = ?').run(pay.authority, placed.orderId);
       this.log('order_created', { orderId: placed.orderId, total: placed.total });
       return { token, paymentUrl: pay.payUrl };
     } catch (err) {
@@ -105,10 +108,11 @@ export class OrderService {
 
   /** Puts reserved stock back – only the first call for an open order has any effect. */
   release(orderId: number, status: 'failed' | 'expired' | 'cancelled'): boolean {
-    return this.db.transaction(() => {
-      const r = this.db.prepare("UPDATE orders SET status = ? WHERE id = ? AND status IN ('pending','verifying')").run(status, orderId);
+    if (!this.db) return false;
+    return this.db!.transaction(() => {
+      const r = this.db!.prepare("UPDATE orders SET status = ? WHERE id = ? AND status IN ('pending','verifying')").run(status, orderId);
       if (r.changes !== 1) return false;
-      this.db.prepare(
+      this.db!.prepare(
         `UPDATE stock SET quantity = quantity + (
            SELECT COALESCE(SUM(quantity),0) FROM order_items oi
            WHERE oi.order_id = ? AND oi.product_id = stock.product_id AND oi.color_index = stock.color_index AND oi.size_index = stock.size_index)
@@ -121,20 +125,21 @@ export class OrderService {
 
   /* ---------- gateway callback ---------- */
   async settle(authority: string, gatewayStatus: 'OK' | 'NOK'): Promise<SettleOutcome> {
-    const order = this.db.prepare('SELECT id, token, status, total FROM orders WHERE authority = ?').get(authority) as OrderRow | undefined;
+    if (!this.db) return { status: 'unknown' };
+    const order = this.db!.prepare('SELECT id, token, status, total FROM orders WHERE authority = ?').get(authority) as OrderRow | undefined;
     if (!order) return { status: 'unknown' };
     if (order.status !== 'pending') return { status: order.status, token: order.token }; // replay / already handled
     if (gatewayStatus !== 'OK') {
       this.release(order.id, 'cancelled');
       return { status: 'cancelled', token: order.token };
     }
-    const claim = this.db.prepare("UPDATE orders SET status = 'verifying' WHERE id = ? AND status = 'pending'").run(order.id);
+    const claim = this.db!.prepare("UPDATE orders SET status = 'verifying' WHERE id = ? AND status = 'pending'").run(order.id);
     if (claim.changes !== 1) return { status: this.statusOf(order.id), token: order.token };
     try {
       // Amount comes from our own record, never from the browser.
       const v = await this.gateway.verify({ authority, amountRial: order.total * 10 });
       if (v.ok && v.refId) {
-        this.db.prepare("UPDATE orders SET status = 'paid', ref_id = ?, paid_at = ? WHERE id = ? AND status = 'verifying'")
+        this.db!.prepare("UPDATE orders SET status = 'paid', ref_id = ?, paid_at = ? WHERE id = ? AND status = 'verifying'")
           .run(v.refId, Date.now(), order.id);
         this.log('payment_verified', { orderId: order.id });
         return { status: 'paid', token: order.token };
@@ -143,18 +148,18 @@ export class OrderService {
       this.log('payment_rejected', { orderId: order.id, code: v.code });
       return { status: 'failed', token: order.token };
     } catch (err) {
-      this.db.prepare("UPDATE orders SET status = 'pending' WHERE id = ? AND status = 'verifying'").run(order.id);
+      this.db!.prepare("UPDATE orders SET status = 'pending' WHERE id = ? AND status = 'verifying'").run(order.id);
       this.log('verify_error', { orderId: order.id, error: String(err) });
       return { status: 'pending', token: order.token };
     }
   }
 
   private statusOf(id: number): OrderStatus {
-    return (this.db.prepare('SELECT status FROM orders WHERE id = ?').get(id) as { status: OrderStatus }).status;
+    return (this.db!.prepare('SELECT status FROM orders WHERE id = ?').get(id) as { status: OrderStatus }).status;
   }
 
   publicOrder(token: string): PublicOrder | null {
-    const r = this.db.prepare('SELECT status, total, ref_id FROM orders WHERE token = ?').get(token) as
+    const r = this.db!.prepare('SELECT status, total, ref_id FROM orders WHERE token = ?').get(token) as
       { status: OrderStatus; total: number; ref_id: string | null } | undefined;
     if (!r) return null;
     return { status: r.status === 'verifying' ? 'pending' : r.status, total: r.total, refId: r.status === 'paid' ? r.ref_id : null };
@@ -162,13 +167,15 @@ export class OrderService {
 
   /* ---------- housekeeping ---------- */
   expireStale(now = Date.now()): number {
-    const rows = this.db.prepare("SELECT id FROM orders WHERE status = 'pending' AND expires_at < ?").all(now) as { id: number }[];
+    if (!this.db) return 0;
+    const rows = this.db!.prepare("SELECT id FROM orders WHERE status = 'pending' AND expires_at < ?").all(now) as { id: number }[];
     return rows.filter((r) => this.release(r.id, 'expired')).length;
   }
 
   /** After a crash an order can be left in 'verifying'; make it verifiable again. */
   recoverInterrupted() {
-    this.db.prepare("UPDATE orders SET status = 'pending' WHERE status = 'verifying'").run();
+    if (!this.db) return;
+    this.db!.prepare("UPDATE orders SET status = 'pending' WHERE status = 'verifying'").run();
   }
 }
 
